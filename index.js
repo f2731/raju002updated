@@ -13,11 +13,10 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 
 const { wasi_connectSession, wasi_clearSession } = require('./wasilib/session');
-const { wasi_connectDatabase } = require('./wasilib/database');
+const { wasi_connectDatabase, wasi_getBotConfig, wasi_updateBotConfig } = require('./wasilib/database');
 
 const config = require('./wasi');
 const { cleanTempFiles } = require('./wasilib/cleaner');
-const { attachDashboard } = require('./dashboard');
 
 // Load persistent config
 const CONFIG_FILE = path.join(__dirname, 'botConfig.json');
@@ -52,39 +51,24 @@ const QRCode = require('qrcode');
 // -----------------------------------------------------------------------------
 // SESSION STATE
 // -----------------------------------------------------------------------------
+const sessions = new Map();
+// Cached MongoDB mappings; updated immediately when the dashboard saves.
+let dashboardForwardMappings = [];
+
+// Middleware
 wasi_app.use(express.json());
 wasi_app.use(express.static(path.join(__dirname, 'public')));
 
-const sessions = new Map();
-let dashboardSettings = null;
-const dashboard = attachDashboard(wasi_app, {
-    config, sessions,
-    onSettingsChanged: (settings) => {
-        dashboardSettings = settings;
-        global.__RAJU_DASHBOARD_SETTINGS = settings;
-        config.autoForwardEnabled = settings.autoForwardEnabled;
-        config.albumForwardEnabled = settings.albumForwardEnabled;
-        config.antiCallEnabled = settings.antiCallEnabled;
-        config.antiLinkEnabled = settings.antiLinkEnabled;
-        saveBotConfig();
-    },
-    getRuntimeStatus: () => ({ autoForward: !!config.autoForwardEnabled, albumForward: !!config.albumForwardEnabled, antiCall: !!config.antiCallEnabled, antiLink: !!config.antiLinkEnabled })
-});
-
-// Static and JSON middleware are registered before dashboard routes.
 // Keep-Alive Route
 wasi_app.get('/ping', (req, res) => res.status(200).send('pong'));
-// Safe temporary-file cleanup. Never force-delete active downloads.
-let lastTempCleanup = Date.now();
+// Auto Clear Memory every 30 minutes
 setInterval(() => {
     try {
-        const minutes = dashboardSettings?.tempCleanupMinutes || 30;
-        if (dashboardSettings?.tempCleanupEnabled !== false && Date.now() - lastTempCleanup >= minutes * 60 * 1000) {
-            cleanTempFiles(false);
-            lastTempCleanup = Date.now();
-        }
-    } catch (e) { console.error('Auto clean error:', e.message); }
-}, 60 * 1000);
+        cleanTempFiles(true);
+    } catch (e) {
+        console.error('Auto clean error:', e.message);
+    }
+}, 30 * 60 * 1000);
 
 // -----------------------------------------------------------------------------
 // AUTO FORWARD & ADVANCED MULTI-GROUP MAPPING CONFIGURATION
@@ -118,7 +102,6 @@ const NEW_TEXT = process.env.NEW_TEXT
 
 // Helper to parse ADVANCED_MAPPING from Heroku Env
 function getAdvancedMappings() {
-    if (dashboardSettings?.mappings?.length) return dashboardSettings.mappings;
     const rawMapping = process.env.ADVANCED_MAPPING || '';
     if (!rawMapping) return [];
     
@@ -128,7 +111,8 @@ function getAdvancedMappings() {
             return {
                 source: parts[0].trim(),
                 target: parts[1].trim(),
-                types: parts[2] ? parts[2].toLowerCase().split(',').map(t => t.trim()) : ['document', 'image', 'video', 'album', 'text', 'voice', 'audio', 'sticker']
+                enabled: true,
+                types: parts[2] ? parts[2].toLowerCase().split(',').map(t => t.trim()) : ['document', 'image', 'video', 'album', 'text', 'voice', 'audio']
             };
         }
         return null;
@@ -164,16 +148,27 @@ function cleanNewsletterText(text) {
 function replaceCaption(caption) {
     if (!caption) return caption;
     let result = caption;
-    if (dashboardSettings) {
-        if (dashboardSettings.textReplaceEnabled) {
-            for (const oldText of (dashboardSettings.oldTextRules || [])) if (oldText) result = result.split(oldText).join(dashboardSettings.newText || '');
-            for (const removeText of (dashboardSettings.removeTextRules || [])) if (removeText) result = result.split(removeText).join('');
-        }
-    } else {
-        if (OLD_TEXT_REGEX.length && NEW_TEXT) OLD_TEXT_REGEX.forEach(regex => { regex.lastIndex = 0; result = result.replace(regex, NEW_TEXT); });
-        if (REMOVE_TEXT_REGEX.length) REMOVE_TEXT_REGEX.forEach(regex => { regex.lastIndex = 0; result = result.replace(regex, ''); });
+
+    if (OLD_TEXT_REGEX.length && NEW_TEXT) {
+        OLD_TEXT_REGEX.forEach(regex => {
+            regex.lastIndex = 0;
+            result = result.replace(regex, NEW_TEXT);
+        });
     }
-    return result.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+
+    if (REMOVE_TEXT_REGEX.length) {
+        REMOVE_TEXT_REGEX.forEach(regex => {
+            regex.lastIndex = 0;
+            result = result.replace(regex, '');
+        });
+    }
+
+    result = result
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    return result;
 }
 
 function replaceFileName(fileName) {
@@ -481,15 +476,13 @@ async function startSession(sessionId) {
     const sessionState = {
         sock: null,
         isConnected: false,
-        isRegistered: false,
         qr: null,
         reconnectAttempts: 0,
     };
     sessions.set(sessionId, sessionState);
 
-    const { wasi_sock, saveCreds, isRegistered } = await wasi_connectSession(false, sessionId);
+    const { wasi_sock, saveCreds } = await wasi_connectSession(false, sessionId);
     sessionState.sock = wasi_sock;
-    sessionState.isRegistered = !!isRegistered;
 
     wasi_sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
@@ -506,7 +499,7 @@ async function startSession(sessionId) {
 
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 440;
 
-            if (shouldReconnect && dashboardSettings?.autoRestartEnabled !== false) {
+            if (shouldReconnect) {
                 setTimeout(() => { startSession(sessionId); }, 3000);
             } else {
                 sessions.delete(sessionId);
@@ -708,7 +701,13 @@ async function startSession(sessionId) {
             // Anti-protection checks...
             if (config.antiLinkEnabled && isGroup && !wasi_msg.key.fromMe) {
                 const hasLink = /https?:\/\/[^\s]+|www\.[^\s]+|[a-zA-Z0-9][-a-zA-Z0-9]{0,62}(\.[a-zA-Z0-9][-a-zA-Z0-9]{0,62})+\b/i.test(msgText) || msgText.includes('wa.me/');
-                if (hasLink) {
+                const isPlainOrLinkText = !!(msgContent.conversation || msgContent.extendedTextMessage);
+                const isVoiceMessage = !!(msgContent.audioMessage && msgContent.audioMessage.ptt);
+                const isStatusMention = msgText.toLowerCase().includes("'s status") || 
+                                        msgText.includes("This group was mentioned") || 
+                                        msgContent.extendedTextMessage?.contextInfo?.quotedMessage?.protocolMessage?.type === 3;
+
+                if (hasLink || isPlainOrLinkText || isVoiceMessage || isStatusMention) {
                     try {
                         const groupMetadata = await wasi_sock.groupMetadata(rawFrom);
                         const participants = groupMetadata.participants || [];
@@ -718,6 +717,7 @@ async function startSession(sessionId) {
                         if (isAdmin) return; 
 
                         await wasi_sock.sendMessage(rawFrom, { delete: wasi_msg.key });
+                        await wasi_sock.groupParticipantsUpdate(rawFrom, [senderJid], 'remove');
                         return; 
                     } catch (err) {
                         console.error('❌ Anti-protection error:', err.message);
@@ -736,50 +736,49 @@ async function startSession(sessionId) {
             const isImage = !!msgContent.imageMessage;
             const isVideo = !!msgContent.videoMessage;
             const isDocument = !!(msgContent.documentMessage || msgContent.documentWithCaptionMessage?.message?.documentMessage);
-            const isSticker = !!msgContent.stickerMessage;
             const isVoice = !!(msgContent.audioMessage && msgContent.audioMessage.ptt);
             const isAudio = !!(msgContent.audioMessage && !msgContent.audioMessage.ptt);
-            
             const isAlbum = !!(
-                msgContent.albumMessage || 
+                msgContent.albumMessage ||
                 msgContent.messageContextInfo?.messageAssociation ||
                 msgContent.ephemeralMessage?.message?.albumMessage ||
                 msgContent.viewOnceMessageV2?.message?.albumMessage
             );
 
-            // Check advanced mappings from Heroku Env
-            const mappings = getAdvancedMappings();
-            const matchingRules = mappings.filter(rule => cleanFrom.includes(cleanJid(rule.source)));
-
+            // Dashboard rules take priority. If none are saved, retain legacy Heroku env mappings.
+            let mappings = dashboardForwardMappings;
+            if (!mappings.length) {
+                try {
+                    const saved = await wasi_getBotConfig(config.sessionId || 'wasi_session');
+                    if (Array.isArray(saved?.forwardMappings) && saved.forwardMappings.length) {
+                        mappings = saved.forwardMappings;
+                        dashboardForwardMappings = mappings;
+                    }
+                } catch (_) {}
+            }
+            if (!mappings.length) mappings = getAdvancedMappings();
+            const matchingRules = mappings.filter(rule => rule.enabled !== false && cleanFrom.includes(cleanJid(rule.source)));
             if (matchingRules.length === 0) return;
-            if (isAlbum && (config.albumForwardEnabled === false || dashboardSettings?.albumForwardEnabled === false)) return;
 
+            // Album is checked first so album items use the dedicated Album switch.
             let currentMsgType = '';
-            if (isDocument) currentMsgType = 'document';
+            if (isAlbum) currentMsgType = 'album';
+            else if (isDocument) currentMsgType = 'document';
             else if (isVideo) currentMsgType = 'video';
             else if (isImage) currentMsgType = 'image';
-            else if (isSticker) currentMsgType = 'sticker';
             else if (isVoice) currentMsgType = 'voice';
             else if (isAudio) currentMsgType = 'audio';
             else if (isText) currentMsgType = 'text';
-            else if (isAlbum) currentMsgType = 'album';
 
-            let targetsToSend = [];
-
-            for (const rule of matchingRules) {
-                const dashboardTypeAllowed = !dashboardSettings || dashboardSettings.allowedTypes?.[currentMsgType] !== false;
-                const isAllowed = dashboardTypeAllowed && (rule.types.includes(currentMsgType) || 
-                                  (isAlbum && (rule.types.includes('album') || rule.types.includes('video') || rule.types.includes('image'))));
-                if (isAllowed) {
-                    targetsToSend.push(rule.target);
-                }
-            }
+            const targetsToSend = matchingRules
+                .filter(rule => Array.isArray(rule.types) && rule.types.includes(currentMsgType))
+                .map(rule => rule.target);
 
             if (targetsToSend.length === 0) return;
 
             for (const targetJid of targetsToSend) {
                 if (wasi_msg.message) {
-                    for (let attempt = 1; attempt <= ((dashboardSettings?.downloadRetry ?? 3) + 1); attempt++) {
+                    for (let attempt = 1; attempt <= 3; attempt++) {
                         try {
                             let cleanMessage = JSON.parse(JSON.stringify(wasi_msg.message));
 
@@ -796,17 +795,13 @@ async function startSession(sessionId) {
                             };
                             cleanContext(cleanMessage);
 
-                            if (dashboardSettings?.textReplaceEnabled) {
-                                if (cleanMessage.conversation) cleanMessage.conversation = replaceCaption(cleanMessage.conversation);
-                                if (cleanMessage.extendedTextMessage?.text) cleanMessage.extendedTextMessage.text = replaceCaption(cleanMessage.extendedTextMessage.text);
-                            }
-                            if (dashboardSettings?.captionEditing !== false && cleanMessage.imageMessage?.caption) {
+                            if (cleanMessage.imageMessage?.caption) {
                                 cleanMessage.imageMessage.caption = replaceCaption(cleanMessage.imageMessage.caption);
                             }
-                            if (dashboardSettings?.captionEditing !== false && cleanMessage.videoMessage?.caption) {
+                            if (cleanMessage.videoMessage?.caption) {
                                 cleanMessage.videoMessage.caption = replaceCaption(cleanMessage.videoMessage.caption);
                             }
-                            if (dashboardSettings?.captionEditing !== false && cleanMessage.documentMessage) {
+                            if (cleanMessage.documentMessage) {
                                 if (cleanMessage.documentMessage.caption) {
                                     cleanMessage.documentMessage.caption = replaceCaption(cleanMessage.documentMessage.caption);
                                 }
@@ -814,7 +809,7 @@ async function startSession(sessionId) {
                                     cleanMessage.documentMessage.fileName = replaceFileName(cleanMessage.documentMessage.fileName);
                                 }
                             }
-                            if (dashboardSettings?.captionEditing !== false && cleanMessage.documentWithCaptionMessage?.message?.documentMessage) {
+                            if (cleanMessage.documentWithCaptionMessage?.message?.documentMessage) {
                                 const docMsg = cleanMessage.documentWithCaptionMessage.message.documentMessage;
                                 if (docMsg.caption) {
                                     docMsg.caption = replaceCaption(docMsg.caption);
@@ -827,7 +822,7 @@ async function startSession(sessionId) {
                             await wasi_sock.relayMessage(targetJid, cleanMessage, { messageId: wasi_msg.key.id });
                             break;
                         } catch (err) {
-                            if (attempt <= (dashboardSettings?.downloadRetry ?? 3)) await new Promise(res => setTimeout(res, 3000));
+                            if (attempt < 3) await new Promise(res => setTimeout(res, 3000));
                         }
                     }
                 }
@@ -842,6 +837,51 @@ async function startSession(sessionId) {
 // ============================================================
 // 🚀 ALL APIS
 // ============================================================
+
+// -----------------------------------------------------------------------------
+// PER-PAIR FORWARD MAPPING API (MongoDB-backed)
+// -----------------------------------------------------------------------------
+const ALLOWED_FORWARD_TYPES = new Set(['image', 'video', 'document', 'album', 'text', 'voice', 'audio']);
+
+function normalizeForwardMappings(input) {
+    if (!Array.isArray(input)) throw new Error('mappings must be an array');
+    if (input.length > 100) throw new Error('Maximum 100 mappings are allowed');
+    const seenSources = new Set();
+    return input.map((item, index) => {
+        const source = String(item?.source || '').trim();
+        const target = String(item?.target || '').trim();
+        if (!/^\d+(?:-\d+)?@g\.us$/.test(source) || !/^\d+(?:-\d+)?@g\.us$/.test(target)) {
+            throw new Error(`Mapping ${index + 1}: Source and Destination must be valid group JIDs ending in @g.us`);
+        }
+        if (seenSources.has(source)) throw new Error(`Source group is repeated: ${source}`);
+        seenSources.add(source);
+        const types = Array.isArray(item.types) ? [...new Set(item.types.map(t => String(t).toLowerCase()).filter(t => ALLOWED_FORWARD_TYPES.has(t)))] : [];
+        return { id: String(item.id || `${Date.now()}-${index}`), source, target, enabled: item.enabled !== false, types };
+    });
+}
+
+wasi_app.get('/api/forward-mappings', async (req, res) => {
+    try {
+        const dbConfig = await wasi_getBotConfig(config.sessionId || 'wasi_session');
+        const mappings = Array.isArray(dbConfig?.forwardMappings) ? dbConfig.forwardMappings : dashboardForwardMappings;
+        res.json({ success: true, mappings });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+wasi_app.put('/api/forward-mappings', async (req, res) => {
+    try {
+        const mappings = normalizeForwardMappings(req.body?.mappings);
+        const sessionId = config.sessionId || 'wasi_session';
+        const saved = await wasi_updateBotConfig(sessionId, { forwardMappings: mappings });
+        if (!saved) return res.status(503).json({ success: false, error: 'MongoDB is not connected; settings were not saved.' });
+        dashboardForwardMappings = mappings;
+        res.json({ success: true, mappings, message: 'Mappings saved to MongoDB and applied without restart.' });
+    } catch (error) {
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
 
 wasi_app.get('/api/status', async (req, res) => {
     const sessionId = req.query.sessionId || config.sessionId || 'wasi_session';
@@ -940,7 +980,10 @@ wasi_app.listen(wasi_port, () => {
 async function main() {
     if (config.mongoDbUrl) {
         await wasi_connectDatabase(config.mongoDbUrl);
-        await dashboard.load();
+        try {
+            const savedConfig = await wasi_getBotConfig(config.sessionId || 'wasi_session');
+            if (Array.isArray(savedConfig?.forwardMappings)) dashboardForwardMappings = savedConfig.forwardMappings;
+        } catch (e) { console.error('Could not load dashboard mappings:', e.message); }
     }
 
     const sessionId = config.sessionId || 'wasi_session';
