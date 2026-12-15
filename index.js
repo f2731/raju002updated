@@ -54,6 +54,41 @@ const QRCode = require('qrcode');
 const sessions = new Map();
 // Cached MongoDB mappings; updated immediately when the dashboard saves.
 let dashboardForwardMappings = [];
+const DEFAULT_DASHBOARD_SETTINGS = {
+    autoForwardEnabled: config.autoForwardEnabled !== false,
+    albumForwardEnabled: config.albumForwardEnabled !== false,
+    antiCallEnabled: config.antiCallEnabled !== false,
+    antiLinkEnabled: config.antiLinkEnabled === true,
+    textReplaceEnabled: false,
+    captionEditingEnabled: true,
+    oldTextRules: [],
+    newText: '',
+    removeTextRules: [],
+    temporaryFileCleanupEnabled: true,
+    tempCleanupIntervalMinutes: 30,
+    forwardRetryCount: 3
+};
+let dashboardSettings = { ...DEFAULT_DASHBOARD_SETTINGS };
+function applyDashboardSettings(settings = {}) {
+    dashboardSettings = { ...DEFAULT_DASHBOARD_SETTINGS, ...settings };
+    config.autoForwardEnabled = dashboardSettings.autoForwardEnabled !== false;
+    config.albumForwardEnabled = dashboardSettings.albumForwardEnabled !== false;
+    config.antiCallEnabled = dashboardSettings.antiCallEnabled !== false;
+    config.antiLinkEnabled = dashboardSettings.antiLinkEnabled === true;
+    saveBotConfig();
+}
+function applyLiteralTextRules(value) {
+    if (typeof value !== 'string' || !dashboardSettings.textReplaceEnabled) return value;
+    let result = value;
+    const replacement = String(dashboardSettings.newText || '');
+    for (const oldText of (dashboardSettings.oldTextRules || [])) {
+        if (oldText) result = result.split(oldText).join(replacement);
+    }
+    for (const removeText of (dashboardSettings.removeTextRules || [])) {
+        if (removeText) result = result.split(removeText).join('');
+    }
+    return result.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
 
 // Middleware
 wasi_app.use(express.json());
@@ -61,14 +96,20 @@ wasi_app.use(express.static(path.join(__dirname, 'public')));
 
 // Keep-Alive Route
 wasi_app.get('/ping', (req, res) => res.status(200).send('pong'));
-// Auto Clear Memory every 30 minutes
+// Check temporary-file cleanup schedule every minute; interval is dashboard-configurable.
+let lastTempCleanupAt = Date.now();
 setInterval(() => {
     try {
-        cleanTempFiles(true);
+        if (dashboardSettings.temporaryFileCleanupEnabled === false) return;
+        const intervalMs = Math.max(5, Number(dashboardSettings.tempCleanupIntervalMinutes) || 30) * 60 * 1000;
+        if (Date.now() - lastTempCleanupAt >= intervalMs) {
+            cleanTempFiles(true);
+            lastTempCleanupAt = Date.now();
+        }
     } catch (e) {
         console.error('Auto clean error:', e.message);
     }
-}, 30 * 60 * 1000);
+}, 60 * 1000);
 
 // -----------------------------------------------------------------------------
 // AUTO FORWARD & ADVANCED MULTI-GROUP MAPPING CONFIGURATION
@@ -146,33 +187,25 @@ function cleanNewsletterText(text) {
 }
 
 function replaceCaption(caption) {
-    if (!caption) return caption;
+    if (!caption || dashboardSettings.captionEditingEnabled === false) return caption;
+    if (dashboardSettings.textReplaceEnabled) return applyLiteralTextRules(caption);
     let result = caption;
-
     if (OLD_TEXT_REGEX.length && NEW_TEXT) {
-        OLD_TEXT_REGEX.forEach(regex => {
-            regex.lastIndex = 0;
-            result = result.replace(regex, NEW_TEXT);
-        });
+        OLD_TEXT_REGEX.forEach(regex => { regex.lastIndex = 0; result = result.replace(regex, NEW_TEXT); });
     }
-
     if (REMOVE_TEXT_REGEX.length) {
-        REMOVE_TEXT_REGEX.forEach(regex => {
-            regex.lastIndex = 0;
-            result = result.replace(regex, '');
-        });
+        REMOVE_TEXT_REGEX.forEach(regex => { regex.lastIndex = 0; result = result.replace(regex, ''); });
     }
-
-    result = result
-        .replace(/[ \t]{2,}/g, ' ')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-
-    return result;
+    return result.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function replaceFileName(fileName) {
-    if (!fileName) return fileName;
+    if (!fileName || dashboardSettings.captionEditingEnabled === false) return fileName;
+    if (dashboardSettings.textReplaceEnabled) {
+        const ext = fileName.match(/(\.[a-zA-Z0-9]{1,8})$/)?.[1] || '';
+        const base = ext ? fileName.slice(0, -ext.length) : fileName;
+        return (applyLiteralTextRules(base) || base) + ext;
+    }
     if (!OLD_TEXT_REGEX.length || !NEW_TEXT) return fileName;
 
     const extMatch = fileName.match(/(\.[a-zA-Z0-9]{1,8})$/);
@@ -757,12 +790,12 @@ async function startSession(sessionId) {
                 } catch (_) {}
             }
             if (!mappings.length) mappings = getAdvancedMappings();
-            const matchingRules = mappings.filter(rule => rule.enabled !== false && cleanFrom.includes(cleanJid(rule.source)));
+            const matchingRules = mappings.filter(rule => rule.enabled !== false && cleanFrom === cleanJid(rule.source));
             if (matchingRules.length === 0) return;
 
             // Album is checked first so album items use the dedicated Album switch.
             let currentMsgType = '';
-            if (isAlbum) currentMsgType = 'album';
+            if (isAlbum && dashboardSettings.albumForwardEnabled !== false) currentMsgType = 'album';
             else if (isDocument) currentMsgType = 'document';
             else if (isVideo) currentMsgType = 'video';
             else if (isImage) currentMsgType = 'image';
@@ -778,7 +811,7 @@ async function startSession(sessionId) {
 
             for (const targetJid of targetsToSend) {
                 if (wasi_msg.message) {
-                    for (let attempt = 1; attempt <= 3; attempt++) {
+                    for (let attempt = 1; attempt <= Math.max(1, Math.min(5, Number(dashboardSettings.forwardRetryCount) || 3)); attempt++) {
                         try {
                             let cleanMessage = JSON.parse(JSON.stringify(wasi_msg.message));
 
@@ -795,6 +828,11 @@ async function startSession(sessionId) {
                             };
                             cleanContext(cleanMessage);
 
+                            // Apply literal text replacement to plain-text messages when enabled.
+                            if (dashboardSettings.textReplaceEnabled) {
+                                if (typeof cleanMessage.conversation === 'string') cleanMessage.conversation = applyLiteralTextRules(cleanMessage.conversation);
+                                if (typeof cleanMessage.extendedTextMessage?.text === 'string') cleanMessage.extendedTextMessage.text = applyLiteralTextRules(cleanMessage.extendedTextMessage.text);
+                            }
                             if (cleanMessage.imageMessage?.caption) {
                                 cleanMessage.imageMessage.caption = replaceCaption(cleanMessage.imageMessage.caption);
                             }
@@ -822,7 +860,7 @@ async function startSession(sessionId) {
                             await wasi_sock.relayMessage(targetJid, cleanMessage, { messageId: wasi_msg.key.id });
                             break;
                         } catch (err) {
-                            if (attempt < 3) await new Promise(res => setTimeout(res, 3000));
+                            if (attempt < Math.max(1, Math.min(5, Number(dashboardSettings.forwardRetryCount) || 3))) await new Promise(res => setTimeout(res, 3000));
                         }
                     }
                 }
@@ -839,6 +877,46 @@ async function startSession(sessionId) {
 // ============================================================
 
 // -----------------------------------------------------------------------------
+// CENTRAL DASHBOARD SETTINGS API (MongoDB-backed)
+// -----------------------------------------------------------------------------
+function normalizeDashboardSettings(input = {}) {
+    const lines = value => Array.isArray(value) ? value.map(v => String(v).trim()).filter(Boolean).slice(0, 100) : String(value || '').split(/\r?\n/).map(v => v.trim()).filter(Boolean).slice(0, 100);
+    return {
+        autoForwardEnabled: input.autoForwardEnabled !== false,
+        albumForwardEnabled: input.albumForwardEnabled !== false,
+        antiCallEnabled: input.antiCallEnabled !== false,
+        antiLinkEnabled: input.antiLinkEnabled === true,
+        textReplaceEnabled: input.textReplaceEnabled === true,
+        captionEditingEnabled: input.captionEditingEnabled !== false,
+        oldTextRules: lines(input.oldTextRules),
+        newText: String(input.newText || '').slice(0, 4000),
+        removeTextRules: lines(input.removeTextRules),
+        temporaryFileCleanupEnabled: input.temporaryFileCleanupEnabled !== false,
+        tempCleanupIntervalMinutes: Math.max(5, Math.min(1440, Number(input.tempCleanupIntervalMinutes) || 30)),
+        forwardRetryCount: Math.max(1, Math.min(5, Number(input.forwardRetryCount) || 3))
+    };
+}
+
+wasi_app.get('/api/dashboard-settings', async (req, res) => {
+    try {
+        const dbConfig = await wasi_getBotConfig(config.sessionId || 'wasi_session');
+        const stored = dbConfig?.dashboardSettings || {};
+        res.json({ success: true, settings: { ...DEFAULT_DASHBOARD_SETTINGS, ...stored, ...dashboardSettings } });
+    } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+wasi_app.put('/api/dashboard-settings', async (req, res) => {
+    try {
+        const settings = normalizeDashboardSettings(req.body?.settings || {});
+        const sessionId = config.sessionId || 'wasi_session';
+        const saved = await wasi_updateBotConfig(sessionId, { dashboardSettings: settings });
+        if (!saved) return res.status(503).json({ success: false, error: 'MongoDB is not connected; settings were not saved.' });
+        applyDashboardSettings(settings);
+        res.json({ success: true, settings: dashboardSettings, message: 'Dashboard settings saved to MongoDB and applied.' });
+    } catch (error) { res.status(400).json({ success: false, error: error.message }); }
+});
+
+// -----------------------------------------------------------------------------
 // PER-PAIR FORWARD MAPPING API (MongoDB-backed)
 // -----------------------------------------------------------------------------
 const ALLOWED_FORWARD_TYPES = new Set(['image', 'video', 'document', 'album', 'text', 'voice', 'audio']);
@@ -846,15 +924,16 @@ const ALLOWED_FORWARD_TYPES = new Set(['image', 'video', 'document', 'album', 't
 function normalizeForwardMappings(input) {
     if (!Array.isArray(input)) throw new Error('mappings must be an array');
     if (input.length > 100) throw new Error('Maximum 100 mappings are allowed');
-    const seenSources = new Set();
+    const seenPairs = new Set();
     return input.map((item, index) => {
         const source = String(item?.source || '').trim();
         const target = String(item?.target || '').trim();
         if (!/^\d+(?:-\d+)?@g\.us$/.test(source) || !/^\d+(?:-\d+)?@g\.us$/.test(target)) {
             throw new Error(`Mapping ${index + 1}: Source and Destination must be valid group JIDs ending in @g.us`);
         }
-        if (seenSources.has(source)) throw new Error(`Source group is repeated: ${source}`);
-        seenSources.add(source);
+        const pairKey = `${source}=>${target}`;
+        if (seenPairs.has(pairKey)) throw new Error(`Duplicate Source → Destination pair: ${source} → ${target}`);
+        seenPairs.add(pairKey);
         const types = Array.isArray(item.types) ? [...new Set(item.types.map(t => String(t).toLowerCase()).filter(t => ALLOWED_FORWARD_TYPES.has(t)))] : [];
         return { id: String(item.id || `${Date.now()}-${index}`), source, target, enabled: item.enabled !== false, types };
     });
@@ -983,6 +1062,7 @@ async function main() {
         try {
             const savedConfig = await wasi_getBotConfig(config.sessionId || 'wasi_session');
             if (Array.isArray(savedConfig?.forwardMappings)) dashboardForwardMappings = savedConfig.forwardMappings;
+            if (savedConfig?.dashboardSettings) applyDashboardSettings(savedConfig.dashboardSettings);
         } catch (e) { console.error('Could not load dashboard mappings:', e.message); }
     }
 
