@@ -72,7 +72,9 @@ const wasi_botConfigSchema = new mongoose.Schema({
     autoStatusSeen: { type: Boolean, default: true },
     autoStatusReact: { type: Boolean, default: true },
     autoStatusSave: { type: Boolean, default: false },
-    autoStatusEmojis: { type: [String], default: ['❤️', '🧡', '💛', '💚', '💙', '💜', '🌈', '🔥'] }
+    autoStatusEmojis: { type: [String], default: ['❤️', '🧡', '💛', '💚', '💙', '💜', '🌈', '🔥'] },
+    // Dashboard-managed per-pair auto-forward rules
+    forwardMappings: { type: [mongoose.Schema.Types.Mixed], default: [] }
 });
 
 const wasi_groupSettingsSchema = new mongoose.Schema({
